@@ -60,25 +60,44 @@ async function sendImage(chat: any, jpeg: Blob, options: any) {
 }
 
 async function stickerToJpeg(sticker: any): Promise<Blob> {
-  const md = sticker?.mediaData;
+  const md = unproxy(unproxy(sticker)?.mediaData);
   if (md?.isLottie || /lottie|json/.test(String(sticker?.mimetype ?? md?.mimetype ?? ''))) {
     throw new Error('Lottie (animated vector) stickers have no image to send');
   }
   const blob = (await readStickerBlob(sticker)) ?? (await downloadAndRead(sticker));
-  if (!blob) throw new Error('sticker bytes unavailable');
+  if (!blob) throw new Error(`sticker bytes unavailable (filehash ${md?.filehash ?? '?'}, stage ${md?.mediaStage ?? '?'})`);
   return toJpeg(blob, getConfig().background);
 }
 
-async function readStickerBlob(sticker: any): Promise<Blob | null> {
-  for (const opaque of [sticker?.mediaData?.mediaBlob, sticker?.mediaObject?.mediaBlob]) {
+// Panel stickers can arrive wrapped in a ProxyState; read the real model.
+function unproxy<T = any>(x: any): T {
+  return x?.$ProxyState$state ?? x;
+}
+
+async function readStickerBlob(stickerIn: any): Promise<Blob | null> {
+  const sticker = unproxy(stickerIn);
+  const md = unproxy(sticker?.mediaData);
+
+  // Where the sticker panel itself reads from (WAWebMediaUrlProvider ->
+  // useWAWebInMemoryMediaBlobCache): a Blob cache keyed by the file hash.
+  const filehash: string | undefined = md?.filehash ?? sticker?.filehash;
+  if (filehash) {
     try {
-      if (opaque && !opaque.released && typeof opaque.forceToBlob === 'function') {
-        const b = opaque.forceToBlob();
+      const cache = tryRequire<any>('WAWebMediaInMemoryBlobCache')?.InMemoryMediaBlobCache;
+      const b = cache?.get?.(filehash);
+      if (b instanceof Blob && b.size > 0) return b;
+    } catch {}
+  }
+
+  for (const opaque of [md?.mediaBlob, unproxy(sticker?.mediaObject)?.mediaBlob]) {
+    try {
+      if (opaque && !opaque.released) {
+        const b = typeof opaque.getBlob === 'function' ? opaque.getBlob() ?? opaque.forceToBlob() : opaque.forceToBlob?.();
         if (b instanceof Blob && b.size > 0) return b;
       }
     } catch {}
   }
-  for (const url of [sticker?.mediaData?.renderableUrl, sticker?.mediaObject?.renderableUrl, sticker?.externalUrl]) {
+  for (const url of [md?.renderableUrl, sticker?.externalUrl]) {
     if (typeof url !== 'string' || !url) continue;
     try {
       const r = await fetch(url);
@@ -94,7 +113,7 @@ async function readStickerBlob(sticker: any): Promise<Blob | null> {
 async function downloadAndRead(sticker: any): Promise<Blob | null> {
   const dl = tryRequire<any>('WAWebMediaStickers')?.downloadStickerOrStickerPackIcon;
   if (typeof dl !== 'function') return null;
-  await dl({ sticker, type: 'STICKER' });
+  await dl({ sticker: unproxy(sticker), type: 'STICKER', shouldThrow: false });
   return readStickerBlob(sticker);
 }
 
